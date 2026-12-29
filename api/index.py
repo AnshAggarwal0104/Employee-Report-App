@@ -28,7 +28,6 @@ from reportlab.platypus import (
     TableStyle,
 )
 
-# Loads local .env automatically; ignored on Vercel where env vars are injected
 load_dotenv()
 
 app = FastAPI()
@@ -53,19 +52,19 @@ def get_db_connection():
     return psycopg2.connect(conn_str, cursor_factory=RealDictCursor)
 
 
-def get_employee_by_email(email: str) -> Optional[dict]:
+def get_employee_by_emp_id(emp_id: str) -> Optional[dict]:
     conn = None
     try:
         conn = get_db_connection()
         with conn.cursor() as cur:
             cur.execute(
                 """
-                SELECT email, password_hash, emp_id AS id, name, designation, department, role
+                SELECT emp_id AS id, password_hash, name, designation, department, role
                 FROM employees
-                WHERE LOWER(email) = LOWER(%s)
+                WHERE UPPER(emp_id) = UPPER(%s)
                 LIMIT 1
                 """,
-                (email.strip(),),
+                (emp_id.strip(),),
             )
             return cur.fetchone()
     finally:
@@ -74,25 +73,24 @@ def get_employee_by_email(email: str) -> Optional[dict]:
 
 
 # --- 2. STATELESS SIGNED SESSION HELPERS ---
-def create_session_token(email: str) -> str:
+def create_session_token(emp_id: str) -> str:
     if not SECRET_KEY:
         raise HTTPException(status_code=500, detail="SESSION_SECRET is not configured")
-    sig = hmac.new(SECRET_KEY.encode(), email.encode(), hashlib.sha256).hexdigest()
-    return f"{email}|{sig}"
+    sig = hmac.new(SECRET_KEY.encode(), emp_id.encode(), hashlib.sha256).hexdigest()
+    return f"{emp_id}|{sig}"
 
 
 def verify_session_token(token: Optional[str]) -> Optional[dict]:
     if not SECRET_KEY or not token or "|" not in token:
         return None
-    email, sig = token.rsplit("|", 1)
-    expected = hmac.new(SECRET_KEY.encode(), email.encode(), hashlib.sha256).hexdigest()
+    emp_id, sig = token.rsplit("|", 1)
+    expected = hmac.new(SECRET_KEY.encode(), emp_id.encode(), hashlib.sha256).hexdigest()
     if not hmac.compare_digest(sig, expected):
         return None
-    emp = get_employee_by_email(email)
+    emp = get_employee_by_emp_id(emp_id)
     if not emp:
         return None
     return {
-        "email": emp["email"],
         "id": emp["id"],
         "name": emp["name"],
         "designation": emp["designation"] or "",
@@ -342,7 +340,7 @@ def generate_pdf_bytes(emp, month_label, date_range, working_days, rows, footer,
 
 # --- 4. REQUEST MODELS ---
 class LoginRequest(BaseModel):
-    email: str
+    emp_id: str
     password: str
 
 
@@ -376,11 +374,11 @@ class ReportRequest(BaseModel):
 # --- 5. AUTH & REPORT API ENDPOINTS ---
 @app.post("/api/login")
 def login(data: LoginRequest, response: Response):
-    email = data.email.strip().lower()
-    emp = get_employee_by_email(email)
+    emp_id = data.emp_id.strip()
+    emp = get_employee_by_emp_id(emp_id)
     if not emp or not hmac.compare_digest(emp["password_hash"], hash_pw(data.password)):
-        raise HTTPException(status_code=401, detail="Invalid email or password")
-    token = create_session_token(emp["email"])
+        raise HTTPException(status_code=401, detail="Invalid Employee ID or password")
+    token = create_session_token(emp["id"])
     response.set_cookie(
         key="session",
         value=token,
@@ -390,7 +388,6 @@ def login(data: LoginRequest, response: Response):
         max_age=86400 * 7,
     )
     return {
-        "email": emp["email"],
         "id": emp["id"],
         "name": emp["name"],
         "designation": emp["designation"] or "",
@@ -429,13 +426,12 @@ def generate_pdf(payload: ReportRequest, session: Optional[str] = Cookie(default
             cur.execute(
                 """
                 INSERT INTO reports (
-                    employee_email, emp_id, emp_name, designation, department,
+                    emp_id, emp_name, designation, department,
                     month, year, as_bullets, rows_json, footer_json
                 )
-                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb, %s::jsonb)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s::jsonb, %s::jsonb)
                 """,
                 (
-                    emp["email"],
                     emp["id"],
                     emp["name"],
                     emp["designation"],
@@ -490,13 +486,13 @@ def list_reports(
                 params.append(year)
             if q and q.strip():
                 like_q = f"%{q.strip()}%"
-                conditions.append("(emp_name ILIKE %s OR emp_id ILIKE %s OR employee_email ILIKE %s)")
-                params.extend([like_q, like_q, like_q])
+                conditions.append("(emp_name ILIKE %s OR emp_id ILIKE %s)")
+                params.extend([like_q, like_q])
 
             where_clause = f"WHERE {' AND '.join(conditions)}" if conditions else ""
             cur.execute(
                 f"""
-                SELECT id, employee_email, emp_id, emp_name, designation, department,
+                SELECT id, emp_id, emp_name, designation, department,
                        month, year, as_bullets, rows_json, footer_json,
                        TO_CHAR(submitted_at AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI UTC') AS submitted_at
                 FROM reports
@@ -583,8 +579,8 @@ HTML_PAGE = """<!DOCTYPE html>
       </div>
       <form id="login-form" class="p-6 space-y-4">
         <div>
-          <label class="block text-sm font-semibold mb-1">Email ID</label>
-          <input id="login-email" type="email" required placeholder="name@company.com"
+          <label class="block text-sm font-semibold mb-1">Employee ID</label>
+          <input id="login-emp-id" type="text" required placeholder="e.g. EMP-001"
                  class="w-full border border-slate-300 rounded-lg px-3 py-2 focus:outline-none focus:ring-2 focus:ring-[#133c4c]" />
         </div>
         <div>
@@ -603,7 +599,6 @@ HTML_PAGE = """<!DOCTYPE html>
   <!-- MAIN APP VIEW -->
   <div id="app-view" class="hidden max-w-7xl mx-auto p-4 md:p-6">
     <div class="bg-white rounded-xl shadow-md overflow-hidden border border-slate-200">
-      <!-- Header -->
       <div class="bg-[#133c4c] text-white px-6 py-5 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
         <div>
           <h1 class="text-2xl font-bold tracking-wide">MONTHLY EMPLOYEE PERFORMANCE REPORT</h1>
@@ -730,7 +725,7 @@ HTML_PAGE = """<!DOCTYPE html>
         <div class="flex flex-wrap items-center justify-between gap-3 border-b-2 border-slate-200 pb-3">
           <h2 class="text-base font-bold text-slate-900 tracking-wide">ADMIN PANEL — SUBMITTED SHEETS</h2>
           <div class="flex flex-wrap items-center gap-2 text-sm">
-            <input id="admin-search" type="text" placeholder="Search name, ID, or email..." class="border border-slate-300 rounded-lg px-3 py-1.5" />
+            <input id="admin-search" type="text" placeholder="Search name or Employee ID..." class="border border-slate-300 rounded-lg px-3 py-1.5" />
             <select id="admin-month" class="border border-slate-300 rounded-lg px-2 py-1.5">
               <option value="">All Months</option>
             </select>
@@ -1053,12 +1048,13 @@ document.getElementById("login-form").addEventListener("submit", async (e) => {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({
-      email: document.getElementById("login-email").value,
+      emp_id: document.getElementById("login-emp-id").value,
       password: document.getElementById("login-password").value,
     }),
   });
   if (!res.ok) {
-    errEl.textContent = "Invalid email or password.";
+    const errData = await res.json().catch(() => ({}));
+    errEl.textContent = errData.detail || "Invalid Employee ID or password.";
     errEl.classList.remove("hidden");
     return;
   }
