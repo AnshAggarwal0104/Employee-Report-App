@@ -463,6 +463,138 @@ def generate_pdf(payload: ReportRequest, session: Optional[str] = Cookie(default
     )
 
 
+# --- EMPLOYEE: VIEW, EDIT AND DOWNLOAD OWN REPORTS ---
+@app.get("/api/my/reports")
+def list_my_reports(session: Optional[str] = Cookie(default=None)):
+    emp = verify_session_token(session)
+    if not emp:
+        raise HTTPException(status_code=401, detail="Please log in first")
+
+    conn = None
+    try:
+        conn = get_db_connection()
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT id, month, year, as_bullets, rows_json, footer_json,
+                       TO_CHAR(submitted_at AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI UTC') AS submitted_at
+                FROM reports
+                WHERE emp_id = %s
+                ORDER BY submitted_at DESC
+                LIMIT 200
+                """,
+                (emp["id"],),
+            )
+            return cur.fetchall()
+    finally:
+        if conn:
+            conn.close()
+
+
+@app.put("/api/my/reports/{report_id}")
+def update_my_report(
+    report_id: int,
+    payload: ReportRequest,
+    session: Optional[str] = Cookie(default=None),
+):
+    emp = verify_session_token(session)
+    if not emp:
+        raise HTTPException(status_code=401, detail="Please log in first")
+    if not 1 <= payload.month <= 12:
+        raise HTTPException(status_code=400, detail="Month must be between 1 and 12")
+    if not 2000 <= payload.year <= 2100:
+        raise HTTPException(status_code=400, detail="Please enter a valid year")
+
+    rows_dicts = [r.model_dump() for r in payload.rows]
+    footer_dict = payload.footer.model_dump()
+    conn = None
+    try:
+        conn = get_db_connection()
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                UPDATE reports
+                SET month = %s,
+                    year = %s,
+                    as_bullets = %s,
+                    rows_json = %s::jsonb,
+                    footer_json = %s::jsonb,
+                    submitted_at = CURRENT_TIMESTAMP
+                WHERE id = %s AND emp_id = %s
+                RETURNING id
+                """,
+                (
+                    payload.month,
+                    payload.year,
+                    payload.as_bullets,
+                    json.dumps(rows_dicts),
+                    json.dumps(footer_dict),
+                    report_id,
+                    emp["id"],
+                ),
+            )
+            updated = cur.fetchone()
+            if not updated:
+                raise HTTPException(status_code=404, detail="Report not found")
+            conn.commit()
+    finally:
+        if conn:
+            conn.close()
+
+    month_name = calendar.month_name[payload.month]
+    month_label = f"{month_name} {payload.year}"
+    date_range, working_days = get_working_days_info(payload.year, payload.month)
+    pdf_bytes = generate_pdf_bytes(
+        emp, month_label, date_range, working_days, rows_dicts, footer_dict, payload.as_bullets
+    )
+    filename = f"Performance_Report_{emp['id']}_{month_name}_{payload.year}.pdf"
+    return StreamingResponse(
+        io.BytesIO(pdf_bytes),
+        media_type="application/pdf",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
+
+
+@app.get("/api/my/reports/{report_id}/pdf")
+def download_my_report_pdf(
+    report_id: int,
+    session: Optional[str] = Cookie(default=None),
+):
+    emp = verify_session_token(session)
+    if not emp:
+        raise HTTPException(status_code=401, detail="Please log in first")
+
+    conn = None
+    try:
+        conn = get_db_connection()
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT * FROM reports WHERE id = %s AND emp_id = %s LIMIT 1",
+                (report_id, emp["id"]),
+            )
+            rec = cur.fetchone()
+    finally:
+        if conn:
+            conn.close()
+
+    if not rec:
+        raise HTTPException(status_code=404, detail="Report not found")
+
+    month_name = calendar.month_name[rec["month"]]
+    month_label = f"{month_name} {rec['year']}"
+    date_range, working_days = get_working_days_info(rec["year"], rec["month"])
+    pdf_bytes = generate_pdf_bytes(
+        emp, month_label, date_range, working_days,
+        rec["rows_json"], rec["footer_json"], rec["as_bullets"]
+    )
+    filename = f"Performance_Report_{emp['id']}_{month_name}_{rec['year']}.pdf"
+    return StreamingResponse(
+        io.BytesIO(pdf_bytes),
+        media_type="application/pdf",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
+
+
 # --- 6. ADMIN PANEL API ENDPOINTS ---
 @app.get("/api/admin/reports")
 def list_reports(
@@ -720,6 +852,32 @@ HTML_PAGE = """<!DOCTYPE html>
         </div>
       </div>
 
+      <!-- EMPLOYEE SUBMITTED REPORTS -->
+      <section id="my-reports-section" class="px-6 pb-6 space-y-3">
+        <div class="flex flex-wrap items-center justify-between gap-3 border-b-2 border-slate-200 pb-2">
+          <div>
+            <h2 class="text-sm font-bold text-slate-900">MY SUBMITTED REPORTS</h2>
+            <p class="text-xs text-slate-500 mt-1">Open a previous report to edit it, or download its PDF.</p>
+          </div>
+          <button id="refresh-my-reports-btn" type="button" class="bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-semibold px-3 py-2 rounded-lg">Refresh</button>
+        </div>
+        <div class="overflow-x-auto border border-slate-300 rounded-lg">
+          <table class="w-full text-sm border-collapse">
+            <thead class="bg-[#2c4c63] text-white text-xs">
+              <tr>
+                <th class="p-2.5 text-left">Reporting Month</th>
+                <th class="p-2.5 text-center">Projects</th>
+                <th class="p-2.5 text-left">Last Submitted</th>
+                <th class="p-2.5 text-center">Actions</th>
+              </tr>
+            </thead>
+            <tbody id="my-reports-body" class="divide-y divide-slate-200"></tbody>
+          </table>
+        </div>
+        <p id="my-reports-empty" class="text-center text-slate-500 text-sm py-4 hidden">You have not submitted any reports yet.</p>
+        <p id="my-reports-error" class="text-sm text-red-600 hidden"></p>
+      </section>
+
       <!-- ADMIN PANEL SECTION -->
       <div id="admin-section" class="hidden p-6 space-y-5">
         <div class="flex flex-wrap items-center justify-between gap-3 border-b-2 border-slate-200 pb-3">
@@ -791,6 +949,7 @@ yearInp.value = now.getFullYear();
 
 let currentUser = null;
 let cachedReports = [];
+let editingReportId = null;
 
 function updateWorkingDays() {
   const y = parseInt(yearInp.value, 10) || now.getFullYear();
@@ -911,13 +1070,16 @@ function showApp(emp) {
   document.getElementById("app-view").classList.remove("hidden");
 
   if (emp.role === "admin") {
+    document.getElementById("my-reports-section").classList.add("hidden");
     document.getElementById("tab-form-btn").classList.remove("hidden");
     document.getElementById("tab-admin-btn").classList.remove("hidden");
     showAdminTab();
   } else {
+    document.getElementById("my-reports-section").classList.remove("hidden");
     document.getElementById("tab-form-btn").classList.add("hidden");
     document.getElementById("tab-admin-btn").classList.add("hidden");
     showFormTab();
+    loadMyReports();
   }
 }
 
@@ -926,6 +1088,84 @@ function showLogin() {
   document.getElementById("app-view").classList.add("hidden");
   document.getElementById("login-view").classList.remove("hidden");
 }
+
+function setFormForEditing(report) {
+  editingReportId = report.id;
+  monthSel.value = String(report.month);
+  yearInp.value = report.year;
+  updateWorkingDays();
+  document.getElementById("bullet-toggle").checked = !!report.as_bullets;
+
+  const body = document.getElementById("tracker-body");
+  body.innerHTML = "";
+  const rows = Array.isArray(report.rows_json) ? report.rows_json : [];
+  (rows.length ? rows : [{}]).forEach(row => {
+    addProjectRow();
+    const tr = body.lastElementChild;
+    tr.querySelector(".r-name").value = row.project_name || "";
+    tr.querySelector(".r-dates").value = row.working_dates || "";
+    tr.querySelector(".r-target").value = row.target || "";
+    tr.querySelector(".r-done").value = row.actual_done || "";
+    tr.querySelector(".r-prog").value = row.progress ?? 0;
+    tr.querySelector(".r-status").value = row.status || "AUTO";
+    tr.querySelector(".r-reason").value = row.reason_for_pending || "";
+    tr.querySelector(".r-blockers").value = row.blockers || "";
+    tr.querySelector(".r-prog").dispatchEvent(new Event("input"));
+  });
+
+  const footer = report.footer_json || {};
+  document.getElementById("f-prepared").value = footer.prepared_by || "";
+  document.getElementById("f-reviewed").value = footer.reviewed_by || "";
+  document.getElementById("f-date").value = footer.date_of_review || "";
+  document.getElementById("f-signature").value = footer.signature || "";
+  document.getElementById("f-approval").value = footer.approval || "";
+
+  const btn = document.getElementById("download-pdf-btn");
+  btn.textContent = "Save Changes & Download Updated PDF";
+  document.getElementById("submit-status").classList.add("hidden");
+  document.getElementById("form-section").scrollIntoView({ behavior: "smooth", block: "start" });
+}
+
+async function loadMyReports() {
+  const tbody = document.getElementById("my-reports-body");
+  const empty = document.getElementById("my-reports-empty");
+  const error = document.getElementById("my-reports-error");
+  tbody.innerHTML = "";
+  empty.classList.add("hidden");
+  error.classList.add("hidden");
+
+  try {
+    const res = await fetch("/api/my/reports");
+    if (res.status === 401) { showLogin(); return; }
+    if (!res.ok) throw new Error("Could not load your reports.");
+    const reports = await res.json();
+    if (!reports.length) {
+      empty.classList.remove("hidden");
+      return;
+    }
+
+    reports.forEach(report => {
+      const tr = document.createElement("tr");
+      tr.className = "hover:bg-slate-50";
+      const monthName = MONTHS[report.month - 1] || "Unknown month";
+      tr.innerHTML = `
+        <td class="p-2.5 font-semibold">${monthName} ${report.year}</td>
+        <td class="p-2.5 text-center">${Array.isArray(report.rows_json) ? report.rows_json.length : 0}</td>
+        <td class="p-2.5 text-xs text-slate-600">${escapeHtml(report.submitted_at || "")}</td>
+        <td class="p-2.5 text-center whitespace-nowrap space-x-3">
+          <button type="button" class="my-edit text-[#2c4c63] hover:underline font-semibold text-xs">Edit</button>
+          <a class="text-emerald-700 hover:underline font-semibold text-xs" href="/api/my/reports/${report.id}/pdf">Download PDF</a>
+        </td>`;
+      tr.querySelector(".my-edit").addEventListener("click", () => setFormForEditing(report));
+      tbody.appendChild(tr);
+    });
+  } catch (err) {
+    error.textContent = err.message || "Unable to load reports.";
+    error.classList.remove("hidden");
+  }
+}
+
+document.getElementById("refresh-my-reports-btn").addEventListener("click", loadMyReports);
 
 async function loadAdminReports() {
   const params = new URLSearchParams();
@@ -1068,49 +1308,73 @@ document.getElementById("logout-btn").addEventListener("click", async () => {
 
 document.getElementById("download-pdf-btn").addEventListener("click", async () => {
   const statusEl = document.getElementById("submit-status");
+  const submitBtn = document.getElementById("download-pdf-btn");
   statusEl.classList.add("hidden");
-  const rows = [...document.querySelectorAll("#tracker-body tr")].map(tr => ({
-    project_name: tr.querySelector(".r-name").value,
-    working_dates: tr.querySelector(".r-dates").value,
-    target: tr.querySelector(".r-target").value,
-    actual_done: tr.querySelector(".r-done").value,
-    progress: parseFloat(tr.querySelector(".r-prog").value) || 0,
-    status: tr.querySelector(".r-status").value,
-    reason_for_pending: tr.querySelector(".r-reason").value,
-    blockers: tr.querySelector(".r-blockers").value,
-  }));
+  submitBtn.disabled = true;
+  const originalLabel = editingReportId ? "Save Changes & Download Updated PDF" : "Submit & Download PDF Report";
+  submitBtn.textContent = "Saving...";
 
-  const payload = {
-    month: parseInt(monthSel.value, 10),
-    year: parseInt(yearInp.value, 10),
-    as_bullets: document.getElementById("bullet-toggle").checked,
-    rows,
-    footer: {
-      prepared_by: document.getElementById("f-prepared").value,
-      reviewed_by: document.getElementById("f-reviewed").value,
-      date_of_review: document.getElementById("f-date").value,
-      signature: document.getElementById("f-signature").value,
-      approval: document.getElementById("f-approval").value,
-    },
-  };
+  try {
+    const rows = [...document.querySelectorAll("#tracker-body tr")].map(tr => ({
+      project_name: tr.querySelector(".r-name").value,
+      working_dates: tr.querySelector(".r-dates").value,
+      target: tr.querySelector(".r-target").value,
+      actual_done: tr.querySelector(".r-done").value,
+      progress: parseFloat(tr.querySelector(".r-prog").value) || 0,
+      status: tr.querySelector(".r-status").value,
+      reason_for_pending: tr.querySelector(".r-reason").value,
+      blockers: tr.querySelector(".r-blockers").value,
+    }));
 
-  const res = await fetch("/api/generate-pdf", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(payload),
-  });
-  if (res.status === 401) {
-    showLogin();
-    return;
+    const payload = {
+      month: parseInt(monthSel.value, 10),
+      year: parseInt(yearInp.value, 10),
+      as_bullets: document.getElementById("bullet-toggle").checked,
+      rows,
+      footer: {
+        prepared_by: document.getElementById("f-prepared").value,
+        reviewed_by: document.getElementById("f-reviewed").value,
+        date_of_review: document.getElementById("f-date").value,
+        signature: document.getElementById("f-signature").value,
+        approval: document.getElementById("f-approval").value,
+      },
+    };
+
+    const isEditing = editingReportId !== null;
+    const endpoint = isEditing ? `/api/my/reports/${editingReportId}` : "/api/generate-pdf";
+    const res = await fetch(endpoint, {
+      method: isEditing ? "PUT" : "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+
+    if (res.status === 401) { showLogin(); return; }
+    if (!res.ok) {
+      const errData = await res.json().catch(() => ({}));
+      throw new Error(errData.detail || "Could not save the report.");
+    }
+
+    const blob = await res.blob();
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `Performance_Report_${document.getElementById("emp-id").textContent}_${MONTHS[payload.month - 1]}_${payload.year}.pdf`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+
+    editingReportId = null;
+    submitBtn.textContent = "Submit & Download PDF Report";
+    statusEl.textContent = isEditing ? "Changes saved successfully!" : "Report submitted successfully!";
+    statusEl.classList.remove("hidden");
+    await loadMyReports();
+  } catch (err) {
+    alert(err.message || "Something went wrong while saving the report.");
+  } finally {
+    submitBtn.disabled = false;
+    if (editingReportId !== null) submitBtn.textContent = originalLabel;
   }
-  const blob = await res.blob();
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement("a");
-  a.href = url;
-  a.download = `Performance_Report_${document.getElementById("emp-id").textContent}_${MONTHS[payload.month - 1]}_${payload.year}.pdf`;
-  a.click();
-  URL.revokeObjectURL(url);
-  statusEl.classList.remove("hidden");
 });
 </script>
 </body>
