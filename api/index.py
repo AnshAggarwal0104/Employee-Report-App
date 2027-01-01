@@ -15,7 +15,7 @@ from fastapi.responses import FileResponse, HTMLResponse, StreamingResponse
 from psycopg2.extras import RealDictCursor
 from pydantic import BaseModel
 from reportlab.lib import colors
-from reportlab.lib.pagesizes import A4
+from reportlab.lib.pagesizes import A4, landscape
 from reportlab.lib.styles import ParagraphStyle, getSampleStyleSheet
 from reportlab.lib.units import mm
 from reportlab.platypus import (
@@ -175,7 +175,7 @@ def serve_logo():
     return FileResponse(logo_path, media_type="image/jpeg")
 
 
-# --- 4. PDF GENERATOR (STRICT A4 PORTRAIT + WATERMARK + NO REPEATING HEADERS) ---
+# --- 4. PDF GENERATOR (LEGACY + STRICT A4 PORTRAIT) ---
 def _safe(v) -> str:
     return xml_escape(str(v or "")).replace("\n", "<br/>")
 
@@ -205,6 +205,128 @@ def draw_watermark(canvas, doc):
     except Exception:
         pass
     canvas.restoreState()
+
+
+def is_legacy_record(rec: dict) -> bool:
+    payload = rec.get("payload_json") or {}
+    if isinstance(payload, str):
+        payload = json.loads(payload)
+    rows = rec.get("rows_json") or []
+    if isinstance(rows, str):
+        rows = json.loads(rows)
+    return (not payload) and len(rows) > 0
+
+
+def generate_legacy_pdf(rec: dict) -> bytes:
+    """Renders old rows_json/footer_json reports in their original layout without altering DB data."""
+    buffer = io.BytesIO()
+    doc = SimpleDocTemplate(
+        buffer,
+        pagesize=landscape(A4),
+        leftMargin=12 * mm,
+        rightMargin=12 * mm,
+        topMargin=10 * mm,
+        bottomMargin=10 * mm,
+    )
+    page_w = landscape(A4)[0] - 24 * mm
+    styles = getSampleStyleSheet()
+
+    title_s = ParagraphStyle("LT", parent=styles["Heading1"], fontName="Helvetica-Bold", fontSize=16, leading=20, textColor=colors.white, alignment=1)
+    sub_s = ParagraphStyle("LS", parent=styles["Normal"], fontName="Helvetica", fontSize=9.5, leading=12, textColor=colors.HexColor("#cbd5e1"), alignment=1)
+    sec_s = ParagraphStyle("LSec", parent=styles["Heading2"], fontName="Helvetica-Bold", fontSize=10, leading=13, textColor=colors.HexColor("#0f172a"), spaceAfter=4)
+    th_s = ParagraphStyle("LTH", parent=styles["Normal"], fontName="Helvetica-Bold", fontSize=7.5, leading=9.5, textColor=colors.white, alignment=1)
+    cell_s = ParagraphStyle("LCell", parent=styles["Normal"], fontName="Helvetica", fontSize=8, leading=10.5, textColor=colors.HexColor("#1e293b"))
+    cell_b = ParagraphStyle("LCellB", parent=cell_s, fontName="Helvetica-Bold")
+    lbl_s = ParagraphStyle("LLbl", parent=cell_b, fontSize=8.5)
+    val_s = ParagraphStyle("LVal", parent=cell_s, fontSize=8.5)
+
+    rows = rec.get("rows_json") or []
+    if isinstance(rows, str):
+        rows = json.loads(rows)
+    footer = rec.get("footer_json") or {}
+    if isinstance(footer, str):
+        footer = json.loads(footer)
+
+    month_name = calendar.month_name[rec["month"]]
+    month_label = f"{month_name} {rec['year']}"
+    date_range, working_days = get_working_days_count(rec["year"], rec["month"])
+
+    elements = []
+    banner = Table(
+        [
+            [Paragraph("MONTHLY EMPLOYEE PERFORMANCE REPORT (LEGACY)", title_s)],
+            [Paragraph("Project-Wise Progress &amp; Status Tracker", sub_s)],
+        ],
+        colWidths=[page_w],
+    )
+    banner.setStyle(TableStyle([
+        ("BACKGROUND", (0, 0), (-1, -1), colors.HexColor("#133c4c")),
+        ("TOPPADDING", (0, 0), (-1, 0), 10),
+        ("BOTTOMPADDING", (0, -1), (-1, -1), 10),
+        ("ALIGN", (0, 0), (-1, -1), "CENTER"),
+    ]))
+    elements.append(banner)
+    elements.append(Spacer(1, 10))
+
+    elements.append(Paragraph("EMPLOYEE INFORMATION", sec_s))
+    info_table = Table([
+        [Paragraph("Employee Name:", lbl_s), Paragraph(_safe(rec.get("emp_name")), val_s), Paragraph("Employee ID:", lbl_s), Paragraph(_safe(rec.get("emp_id")), val_s)],
+        [Paragraph("Designation:", lbl_s), Paragraph(_safe(rec.get("designation")), val_s), Paragraph("Department:", lbl_s), Paragraph(_safe(rec.get("department")), val_s)],
+        [Paragraph("Reporting Month:", lbl_s), Paragraph(_safe(month_label), val_s), Paragraph("Working Dates / Days:", lbl_s), Paragraph(_safe(f"{date_range} ({working_days} Working Days)"), val_s)],
+    ], colWidths=[page_w * 0.16, page_w * 0.34, page_w * 0.18, page_w * 0.32])
+    info_table.setStyle(TableStyle([
+        ("GRID", (0, 0), (-1, -1), 0.5, colors.HexColor("#cbd5e1")),
+        ("BACKGROUND", (0, 0), (0, -1), colors.HexColor("#f8fafc")),
+        ("BACKGROUND", (2, 0), (2, -1), colors.HexColor("#f8fafc")),
+        ("LEFTPADDING", (0, 0), (-1, -1), 6), ("RIGHTPADDING", (0, 0), (-1, -1), 6),
+        ("TOPPADDING", (0, 0), (-1, -1), 5), ("BOTTOMPADDING", (0, 0), (-1, -1), 5),
+    ]))
+    elements.append(info_table)
+    elements.append(Spacer(1, 10))
+
+    elements.append(Paragraph("PROJECT-WISE PROGRESS &amp; PERFORMANCE TRACKER", sec_s))
+    col_widths = [page_w * 0.12, page_w * 0.11, page_w * 0.16, page_w * 0.15, page_w * 0.08, page_w * 0.10, page_w * 0.14, page_w * 0.14]
+    t_data = [[
+        Paragraph("PROJECT NAME", th_s), Paragraph("WORKING DATES", th_s),
+        Paragraph("TARGET", th_s), Paragraph("ACTUAL DONE", th_s),
+        Paragraph("PROGRESS", th_s), Paragraph("STATUS", th_s),
+        Paragraph("REASON FOR PENDING", th_s), Paragraph("BLOCKERS / ISSUES", th_s),
+    ]]
+    for r in rows:
+        t_data.append([
+            Paragraph(_safe(r.get("project_name")), cell_b),
+            Paragraph(_safe(r.get("working_dates")), cell_s),
+            Paragraph(_safe(r.get("target")), cell_s),
+            Paragraph(_safe(r.get("actual_done")), cell_s),
+            Paragraph(f"{_safe(r.get('progress', 0))}%", cell_b),
+            Paragraph(_safe(r.get("status", "AUTO")), cell_b),
+            Paragraph(_safe(r.get("reason_for_pending")), cell_s),
+            Paragraph(_safe(r.get("blockers")), cell_s),
+        ])
+    tracker = Table(t_data, colWidths=col_widths, repeatRows=0)
+    tracker.setStyle(TableStyle([
+        ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#2c4c63")),
+        ("GRID", (0, 0), (-1, -1), 0.5, colors.HexColor("#cbd5e1")),
+        ("VALIGN", (0, 0), (-1, -1), "TOP"),
+        ("LEFTPADDING", (0, 0), (-1, -1), 4), ("RIGHTPADDING", (0, 0), (-1, -1), 4),
+        ("TOPPADDING", (0, 0), (-1, -1), 5), ("BOTTOMPADDING", (0, 0), (-1, -1), 5),
+    ]))
+    elements.append(tracker)
+    elements.append(Spacer(1, 16))
+
+    def fmt_f(lbl, val):
+        return f"<b>{lbl}:</b> {_safe(val) if str(val or '').strip() else '______________________'}"
+
+    ft = Table([
+        [Paragraph(fmt_f("Prepared By", footer.get("prepared_by")), val_s), Paragraph(fmt_f("Reviewed By", footer.get("reviewed_by")), val_s), Paragraph(fmt_f("Date of Review", footer.get("date_of_review")), val_s)],
+        [Paragraph(fmt_f("Signature", footer.get("signature")), val_s), Paragraph(fmt_f("Approval", footer.get("approval")), val_s), Paragraph("", val_s)],
+    ], colWidths=[page_w / 3, page_w / 3, page_w / 3])
+    ft.setStyle(TableStyle([("LINEABOVE", (0, 0), (-1, 0), 0.8, colors.HexColor("#cbd5e1")), ("TOPPADDING", (0, 0), (-1, -1), 10)]))
+    elements.append(ft)
+
+    doc.build(elements)
+    buffer.seek(0)
+    return buffer.getvalue()
 
 
 def generate_report_pdf(rec: dict) -> bytes:
@@ -545,7 +667,9 @@ def my_reports(report_type: Optional[str] = None, session: Optional[str] = Cooki
                 cur.execute(
                     """
                     SELECT id, emp_id, emp_name, designation, department, report_type,
-                           report_date::text, month, year, payload_json,
+                           report_date::text, month, year, payload_json, rows_json, footer_json,
+                           ((payload_json IS NULL OR payload_json = '{}'::jsonb)
+                            AND jsonb_array_length(COALESCE(rows_json, '[]'::jsonb)) > 0) AS is_legacy,
                            TO_CHAR(submitted_at AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI UTC') AS submitted_at
                     FROM reports
                     WHERE UPPER(emp_id) = UPPER(%s) AND report_type = %s
@@ -557,7 +681,9 @@ def my_reports(report_type: Optional[str] = None, session: Optional[str] = Cooki
                 cur.execute(
                     """
                     SELECT id, emp_id, emp_name, designation, department, report_type,
-                           report_date::text, month, year, payload_json,
+                           report_date::text, month, year, payload_json, rows_json, footer_json,
+                           ((payload_json IS NULL OR payload_json = '{}'::jsonb)
+                            AND jsonb_array_length(COALESCE(rows_json, '[]'::jsonb)) > 0) AS is_legacy,
                            TO_CHAR(submitted_at AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI UTC') AS submitted_at
                     FROM reports
                     WHERE UPPER(emp_id) = UPPER(%s)
@@ -636,12 +762,14 @@ def update_report(report_id: int, req: SaveReportRequest, session: Optional[str]
     try:
         conn = get_db_connection()
         with conn.cursor() as cur:
-            cur.execute("SELECT emp_id, payload_json FROM reports WHERE id = %s LIMIT 1", (report_id,))
+            cur.execute("SELECT emp_id, payload_json, rows_json FROM reports WHERE id = %s LIMIT 1", (report_id,))
             existing = cur.fetchone()
             if not existing:
                 raise HTTPException(status_code=404, detail="Report not found")
             if user["role"] != "admin" and existing["emp_id"].upper() != user["id"].upper():
                 raise HTTPException(status_code=403, detail="Not authorized to edit this report")
+            if is_legacy_record(existing):
+                raise HTTPException(status_code=400, detail="Legacy reports are preserved read-only and cannot be modified")
 
             # Keep reporting_manager permanent
             existing_payload = existing["payload_json"] or {}
@@ -687,7 +815,7 @@ def download_report_pdf(report_id: int, session: Optional[str] = Cookie(default=
     if user["role"] != "admin" and rec["emp_id"].upper() != user["id"].upper():
         raise HTTPException(status_code=403, detail="Access denied")
 
-    pdf_bytes = generate_report_pdf(rec)
+    pdf_bytes = generate_legacy_pdf(rec) if is_legacy_record(rec) else generate_report_pdf(rec)
     suffix = str(rec.get("report_date") or f"{calendar.month_name[rec['month']]}_{rec['year']}")
     filename = f"Sarvagya_{rec['report_type'].title()}_Report_{rec['emp_id']}_{suffix}.pdf"
     return StreamingResponse(
@@ -834,7 +962,9 @@ def admin_employee_reports(emp_id: str, session: Optional[str] = Cookie(default=
             cur.execute(
                 """
                 SELECT id, emp_id, emp_name, designation, department, report_type,
-                       report_date::text, month, year, payload_json,
+                       report_date::text, month, year, payload_json, rows_json, footer_json,
+                       ((payload_json IS NULL OR payload_json = '{}'::jsonb)
+                        AND jsonb_array_length(COALESCE(rows_json, '[]'::jsonb)) > 0) AS is_legacy,
                        TO_CHAR(submitted_at AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI UTC') AS submitted_at
                 FROM reports
                 WHERE UPPER(emp_id) = UPPER(%s)
@@ -1291,6 +1421,20 @@ HTML_PAGE = """<!DOCTYPE html>
   </div>
 </div>
 
+<!-- READ-ONLY LEGACY REPORT MODAL (PRESERVES OLD FORMAT UNTOUCHED) -->
+<div id="legacy-modal" class="hidden fixed inset-0 bg-black/50 flex items-center justify-center p-4 z-50">
+  <div class="bg-white rounded-xl shadow-2xl max-w-6xl w-full max-h-[85vh] overflow-hidden flex flex-col">
+    <div class="bg-[#133c4c] text-white px-5 py-3 flex items-center justify-between">
+      <h3 id="legacy-modal-title" class="font-bold text-base">Legacy Report (Read-Only)</h3>
+      <div class="flex items-center gap-3">
+        <a id="legacy-modal-pdf" href="#" class="bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold px-3 py-1.5 rounded">Download PDF</a>
+        <button onclick="document.getElementById('legacy-modal').classList.add('hidden')" class="text-white/80 hover:text-white text-2xl leading-none">&times;</button>
+      </div>
+    </div>
+    <div id="legacy-modal-body" class="p-5 overflow-y-auto text-xs space-y-4"></div>
+  </div>
+</div>
+
 <script>
 let currentUser = null;
 let appStatus = null;
@@ -1406,12 +1550,16 @@ async function renderEmployeeDashboard() {
     const tr = document.createElement("tr");
     tr.className = "hover:bg-slate-50";
     const period = r.report_type === "monthly" ? `${MONTHS[r.month - 1]} ${r.year}` : (r.report_date || "");
+    const oldTag = r.is_legacy ? `<span class="ml-1 px-1.5 py-0.5 rounded bg-amber-100 text-amber-800 text-[10px]">OLD</span>` : "";
+    const viewBtn = r.is_legacy
+      ? `<button class="text-amber-700 hover:underline font-semibold text-xs" onclick='viewLegacyReport(${JSON.stringify(r).replace(/'/g,"&#39;")})'>View (Old Format)</button>`
+      : `<button class="text-[#133c4c] hover:underline font-semibold text-xs" onclick='editExistingReport(${JSON.stringify(r).replace(/'/g,"&#39;")})'>View / Edit</button>`;
     tr.innerHTML = `
-      <td class="p-2.5 font-semibold uppercase text-xs">${esc(r.report_type)}</td>
+      <td class="p-2.5 font-semibold uppercase text-xs">${esc(r.report_type)}${oldTag}</td>
       <td class="p-2.5">${esc(period)}</td>
       <td class="p-2.5 text-xs text-slate-500">${esc(r.submitted_at)}</td>
       <td class="p-2.5 text-center space-x-2">
-        <button class="text-[#133c4c] hover:underline font-semibold text-xs" onclick='editExistingReport(${JSON.stringify(r).replace(/'/g,"&#39;")})'>View / Edit</button>
+        ${viewBtn}
         <a class="text-emerald-700 hover:underline font-semibold text-xs" href="/api/reports/${r.id}/pdf">PDF</a>
       </td>
     `;
@@ -1635,6 +1783,55 @@ function editExistingReport(rec) {
   openReportForm(rec.report_type, rec);
 }
 
+function viewLegacyReport(rec) {
+  document.getElementById("legacy-modal-title").textContent =
+    `${rec.emp_name} (${rec.emp_id}) — ${MONTHS[rec.month - 1]} ${rec.year} (Legacy Format • Read-Only)`;
+  document.getElementById("legacy-modal-pdf").href = `/api/reports/${rec.id}/pdf`;
+
+  const rows = rec.rows_json || [];
+  const f = rec.footer_json || {};
+  const rowsHtml = rows.map(r => `
+    <tr class="border-t border-slate-200 align-top">
+      <td class="p-2 font-semibold">${esc(r.project_name)}</td>
+      <td class="p-2">${esc(r.working_dates)}</td>
+      <td class="p-2 whitespace-pre-line">${esc(r.target)}</td>
+      <td class="p-2 whitespace-pre-line">${esc(r.actual_done)}</td>
+      <td class="p-2 text-center font-bold">${esc(r.progress ?? 0)}%</td>
+      <td class="p-2 text-center font-semibold">${esc(r.status || "AUTO")}</td>
+      <td class="p-2 whitespace-pre-line">${esc(r.reason_for_pending)}</td>
+      <td class="p-2 whitespace-pre-line">${esc(r.blockers)}</td>
+    </tr>
+  `).join("");
+
+  document.getElementById("legacy-modal-body").innerHTML = `
+    <div class="overflow-x-auto border border-slate-300 rounded">
+      <table class="w-full border-collapse min-w-[900px]">
+        <thead class="bg-[#2c4c63] text-white">
+          <tr>
+            <th class="p-2 text-left">Project Name</th>
+            <th class="p-2 text-left">Working Dates</th>
+            <th class="p-2 text-left">Target</th>
+            <th class="p-2 text-left">Actual Done</th>
+            <th class="p-2 text-center">Progress</th>
+            <th class="p-2 text-center">Status</th>
+            <th class="p-2 text-left">Reason for Pending</th>
+            <th class="p-2 text-left">Blockers / Issues</th>
+          </tr>
+        </thead>
+        <tbody>${rowsHtml}</tbody>
+      </table>
+    </div>
+    <div class="grid grid-cols-2 md:grid-cols-3 gap-3 pt-2 border-t border-slate-200 text-xs">
+      <div><b>Prepared By:</b> ${esc(f.prepared_by || "—")}</div>
+      <div><b>Reviewed By:</b> ${esc(f.reviewed_by || "—")}</div>
+      <div><b>Date of Review:</b> ${esc(f.date_of_review || "—")}</div>
+      <div><b>Signature:</b> ${esc(f.signature || "—")}</div>
+      <div><b>Approval:</b> ${esc(f.approval || "—")}</div>
+    </div>
+  `;
+  document.getElementById("legacy-modal").classList.remove("hidden");
+}
+
 function collectPayload() {
   const cat = window._activeDeptCat || currentUser.dept_category;
   const isMonthly = activeReportType === "monthly";
@@ -1796,12 +1993,16 @@ function renderAdminLogTable() {
     const tr = document.createElement("tr");
     tr.className = "hover:bg-slate-50";
     const period = r.report_type === "monthly" ? `${MONTHS[r.month - 1]} ${r.year}` : (r.report_date || "");
+    const oldTag = r.is_legacy ? `<span class="ml-1 px-1.5 py-0.5 rounded bg-amber-100 text-amber-800 text-[10px]">OLD</span>` : "";
+    const viewBtn = r.is_legacy
+      ? `<button class="text-amber-700 hover:underline font-semibold text-xs" onclick='viewLegacyReport(${JSON.stringify(r).replace(/'/g,"&#39;")})'>View (Old Format)</button>`
+      : `<button class="text-[#133c4c] hover:underline font-semibold text-xs" onclick='editExistingReport(${JSON.stringify(r).replace(/'/g,"&#39;")})'>View / Edit</button>`;
     tr.innerHTML = `
-      <td class="p-2.5 font-semibold uppercase text-xs">${esc(r.report_type)}</td>
+      <td class="p-2.5 font-semibold uppercase text-xs">${esc(r.report_type)}${oldTag}</td>
       <td class="p-2.5">${esc(period)}</td>
       <td class="p-2.5 text-xs text-slate-500">${esc(r.submitted_at)}</td>
       <td class="p-2.5 text-center space-x-3">
-        <button class="text-[#133c4c] hover:underline font-semibold text-xs" onclick='editExistingReport(${JSON.stringify(r).replace(/'/g,"&#39;")})'>View / Edit</button>
+        ${viewBtn}
         <a class="text-emerald-700 hover:underline font-semibold text-xs" href="/api/reports/${r.id}/pdf">PDF</a>
         <button class="text-red-600 hover:underline font-semibold text-xs" onclick="adminDeleteReport(${r.id})">Delete</button>
       </td>
