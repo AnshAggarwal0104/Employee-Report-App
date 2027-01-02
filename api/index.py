@@ -712,9 +712,10 @@ def create_report(req: SaveReportRequest, session: Optional[str] = Cookie(defaul
                 detail=f"Monthly report is locked until {unlock_date.strftime('%d %b %Y')} (last 3 days of the month).",
             )
 
-    rdate = req.report_date if rtype == "daily" else None
-    if rtype == "daily" and not rdate:
-        rdate = now_ist().date().isoformat()
+    if rtype == "daily":
+        rdate = now_ist().date().isoformat() if user["role"] != "admin" else (req.report_date or now_ist().date().isoformat())
+    else:
+        rdate = None
 
     # Enforce permanent Reporting Manager from DB
     payload_copy = dict(req.payload or {})
@@ -1113,7 +1114,7 @@ HTML_PAGE = """<!DOCTYPE html>
         </button>
       </div>
 
-      <!-- 01 EMPLOYEE INFORMATION (Reporting Manager is Permanent / Read-Only) -->
+      <!-- 01 EMPLOYEE INFORMATION (Reporting Manager & Reporting Date are Permanent / Read-Only) -->
       <section class="space-y-2">
         <h3 class="text-sm font-bold text-[#133c4c] border-b pb-1">01. EMPLOYEE INFORMATION</h3>
         <div class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-3 text-sm bg-slate-50 p-4 rounded-lg border">
@@ -1122,7 +1123,7 @@ HTML_PAGE = """<!DOCTYPE html>
           <div><span class="block text-xs font-semibold text-slate-500">Designation</span><span id="fi-desig" class="font-semibold"></span></div>
           <div><span class="block text-xs font-semibold text-slate-500">Department</span><span id="fi-dept" class="font-semibold"></span></div>
           <div><span class="block text-xs font-semibold text-slate-500">Reporting Manager</span><span id="fi-manager" class="font-semibold block mt-1"></span></div>
-          <div id="fi-date-wrap"><span class="block text-xs font-semibold text-slate-500">Reporting Date</span><input id="fi-date" type="date" class="w-full border rounded px-2 py-1 mt-0.5 text-sm bg-white" /></div>
+          <div id="fi-date-wrap"><span class="block text-xs font-semibold text-slate-500">Reporting Date</span><span id="fi-date" class="font-semibold block mt-1"></span></div>
           <div id="fi-month-wrap" class="hidden"><span class="block text-xs font-semibold text-slate-500">Reporting Month</span><span id="fi-month-label" class="font-semibold block mt-1"></span></div>
           <div id="fi-doj-wrap" class="hidden"><span class="block text-xs font-semibold text-slate-500">Date of Joining</span><input id="fi-doj" type="text" class="w-full border rounded px-2 py-1 mt-0.5 text-sm bg-white" /></div>
           <div id="fi-wdays-wrap" class="hidden"><span class="block text-xs font-semibold text-slate-500">Working Days (6/wk) / Leave</span><div class="flex gap-2 mt-0.5"><input id="fi-wdays" type="text" class="w-20 border rounded px-2 py-1 text-sm bg-white" placeholder="Days" /><input id="fi-leave" type="text" class="w-20 border rounded px-2 py-1 text-sm bg-white" placeholder="Leave" /></div></div>
@@ -1719,7 +1720,7 @@ function openReportForm(type, existingRec) {
   document.getElementById("fi-desig").textContent = existingRec ? existingRec.designation : currentUser.designation;
   document.getElementById("fi-dept").textContent = dept;
   document.getElementById("fi-manager").textContent = (info.reporting_manager || currentUser.reporting_manager || "—");
-  document.getElementById("fi-date").value = (existingRec && existingRec.report_date) ? existingRec.report_date : appStatus.today;
+  document.getElementById("fi-date").textContent = (existingRec && existingRec.report_date) ? existingRec.report_date : appStatus.today;
   document.getElementById("fi-month-label").textContent = existingRec ? `${MONTHS[existingRec.month - 1]} ${existingRec.year}` : `${appStatus.month_name} ${appStatus.year}`;
   document.getElementById("fi-doj").value = info.date_of_joining ?? currentUser.date_of_joining ?? "";
   document.getElementById("fi-wdays").value = info.working_days ?? appStatus.working_days;
@@ -1923,7 +1924,7 @@ document.getElementById("save-report-btn").onclick = async () => {
     report_type: activeReportType,
     month: appStatus.month,
     year: appStatus.year,
-    report_date: document.getElementById("fi-date").value,
+    report_date: document.getElementById("fi-date").textContent.trim(),
     payload: collectPayload(),
   };
   const url = editingReportId ? `/api/reports/${editingReportId}` : "/api/reports";
