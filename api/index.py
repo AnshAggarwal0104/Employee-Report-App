@@ -77,6 +77,22 @@ def get_working_days_count(year: int, month: int) -> tuple[str, int]:
     return f"{start_date.strftime('%d %b')} - {end_date.strftime('%d %b %Y')}", working_days
 
 
+def validate_reporting_date_range(from_str: str, to_str: str) -> tuple[str, str]:
+    try:
+        d_from = datetime.date.fromisoformat((from_str or "").strip())
+        d_to = datetime.date.fromisoformat((to_str or "").strip())
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Please enter valid From and To dates.")
+    if d_to < d_from:
+        raise HTTPException(status_code=400, detail="'To' date cannot be earlier than 'From' date.")
+    if (d_to - d_from).days > 3:
+        raise HTTPException(
+            status_code=400,
+            detail="Date range cannot exceed 3 days after the 'From' date (e.g., 02-01 to 05-01).",
+        )
+    return d_from.isoformat(), d_to.isoformat()
+
+
 def get_dept_category(department: str) -> str:
     d = (department or "").strip().lower()
     if any(k in d for k in ["xr", "vr", "unity", "unreal", "3d"]):
@@ -356,10 +372,16 @@ def generate_report_pdf(rec: dict) -> bytes:
     if isinstance(payload, str):
         payload = json.loads(payload)
 
+    info = payload.get("employee_info") or {}
     month_name = calendar.month_name[rec["month"]]
-    period_label = f"{month_name} {rec['year']}" if is_monthly else str(rec.get("report_date") or "")
+    if is_monthly:
+        period_label = f"{month_name} {rec['year']}"
+    else:
+        d_from = info.get("reporting_date_from") or str(rec.get("report_date") or "")
+        d_to = info.get("reporting_date_to") or d_from
+        period_label = f"{d_from} to {d_to}" if (d_from and d_to and d_from != d_to) else d_from
+
     report_title = "MONTHLY EMPLOYEE WORK &amp; PERFORMANCE REPORT" if is_monthly else "DAILY EMPLOYEE WORK &amp; PERFORMANCE REPORT"
-    dept_cat = get_dept_category(rec.get("department") or "")
 
     elements = []
 
@@ -399,7 +421,6 @@ def generate_report_pdf(rec: dict) -> bytes:
 
     # 01 EMPLOYEE INFORMATION
     elements.append(Paragraph("01. EMPLOYEE INFORMATION", sec_s))
-    info = payload.get("employee_info") or {}
     info_rows = [
         [Paragraph("Employee Name", lbl_s), Paragraph(_safe(rec.get("emp_name")), val_s), Paragraph("Employee ID", lbl_s), Paragraph(_safe(rec.get("emp_id")), val_s)],
         [Paragraph("Designation", lbl_s), Paragraph(_safe(rec.get("designation")), val_s), Paragraph("Department", lbl_s), Paragraph(_safe(rec.get("department")), val_s)],
@@ -457,36 +478,8 @@ def generate_report_pdf(rec: dict) -> bytes:
             [Paragraph("Quantifiable Output", lbl_s), Paragraph(_safe(ach.get("quantifiable_output")), val_s)],
         ], [page_w * 0.25, page_w * 0.75]))
 
-    # DEPARTMENT-SPECIFIC PERFORMANCE
-    dept_num = "05" if is_monthly else "04"
-    dept_data = payload.get("dept_performance") or []
-    if dept_cat == "xr_vr":
-        dept_title = f"{dept_num}. DEPARTMENT-SPECIFIC PERFORMANCE — XR &amp; VR DEVELOPMENT"
-        d_headers = ["Project", "Asset / Feature / Module", "Work Completed", "Status", "Completion %"]
-        d_rows = [[Paragraph(h, th_s) for h in d_headers]]
-        for r in dept_data:
-            d_rows.append([Paragraph(_safe(r.get("col1")), val_s), Paragraph(_safe(r.get("col2")), val_s), Paragraph(_safe(r.get("col3")), val_s), Paragraph(_safe(r.get("col4")), val_s), Paragraph(_safe(r.get("col5")), val_s)])
-        d_widths = [page_w * 0.18, page_w * 0.22, page_w * 0.36, page_w * 0.13, page_w * 0.11]
-    elif dept_cat == "ui_ux":
-        dept_title = f"{dept_num}. DEPARTMENT-SPECIFIC PERFORMANCE — UI/UX DESIGN"
-        d_headers = ["Activity", "Quantity", "Completed", "Result / Performance"]
-        d_rows = [[Paragraph(h, th_s) for h in d_headers]]
-        for r in dept_data:
-            d_rows.append([Paragraph(_safe(r.get("col1")), val_s), Paragraph(_safe(r.get("col2")), val_s), Paragraph(_safe(r.get("col3")), val_s), Paragraph(_safe(r.get("col4")), val_s)])
-        d_widths = [page_w * 0.30, page_w * 0.14, page_w * 0.14, page_w * 0.42]
-    else:
-        dept_title = f"{dept_num}. DEPARTMENT-SPECIFIC PERFORMANCE — SOFTWARE DEVELOPMENT"
-        d_headers = ["Project", "Module / Feature", "Work Done", "Status", "Completion %"]
-        d_rows = [[Paragraph(h, th_s) for h in d_headers]]
-        for r in dept_data:
-            d_rows.append([Paragraph(_safe(r.get("col1")), val_s), Paragraph(_safe(r.get("col2")), val_s), Paragraph(_safe(r.get("col3")), val_s), Paragraph(_safe(r.get("col4")), val_s), Paragraph(_safe(r.get("col5")), val_s)])
-        d_widths = [page_w * 0.18, page_w * 0.22, page_w * 0.36, page_w * 0.13, page_w * 0.11]
-
-    elements.append(Paragraph(dept_title, sec_s))
-    elements.append(std_table(d_rows, d_widths, header=True))
-
     # PENDING WORK
-    pend_num = "06" if is_monthly else "05"
+    pend_num = "05" if is_monthly else "04"
     elements.append(Paragraph(f"{pend_num}. PENDING WORK", sec_s))
     p_rows = [[Paragraph(h, th_s) for h in ["Pending Task", "Reason for Pending", "Current Status", "Support Required", "Expected Completion"]]]
     for r in payload.get("pending_work") or []:
@@ -496,7 +489,7 @@ def generate_report_pdf(rec: dict) -> bytes:
     # MONTHLY-ONLY MIDDLE SECTIONS
     if is_monthly:
         ch = payload.get("challenges") or {}
-        elements.append(Paragraph("07. CHALLENGES &amp; PROBLEMS", sec_s))
+        elements.append(Paragraph("06. CHALLENGES &amp; PROBLEMS", sec_s))
         elements.append(std_table([
             [Paragraph("Technical", lbl_s), Paragraph(_safe(ch.get("technical")), val_s)],
             [Paragraph("Resource / Team", lbl_s), Paragraph(_safe(ch.get("resource_team")), val_s)],
@@ -506,7 +499,7 @@ def generate_report_pdf(rec: dict) -> bytes:
         ], [page_w * 0.25, page_w * 0.75]))
 
         sup = payload.get("support_required") or {}
-        elements.append(Paragraph("08. SUPPORT REQUIRED FROM MANAGEMENT", sec_s))
+        elements.append(Paragraph("07. SUPPORT REQUIRED FROM MANAGEMENT", sec_s))
         elements.append(std_table([
             [Paragraph("Type of Support", lbl_s), Paragraph(_safe(sup.get("type")), val_s)],
             [Paragraph("Requirement Explanation", lbl_s), Paragraph(_safe(sup.get("explanation")), val_s)],
@@ -514,7 +507,7 @@ def generate_report_pdf(rec: dict) -> bytes:
         ], [page_w * 0.25, page_w * 0.75]))
 
         pi = payload.get("process_improvement") or {}
-        elements.append(Paragraph("09. PROCESS IMPROVEMENT", sec_s))
+        elements.append(Paragraph("08. PROCESS IMPROVEMENT", sec_s))
         elements.append(std_table([
             [Paragraph("Identified Process Improvement?", lbl_s), Paragraph(_safe(pi.get("identified")), val_s)],
             [Paragraph("Current Problem", lbl_s), Paragraph(_safe(pi.get("current_problem")), val_s)],
@@ -523,7 +516,7 @@ def generate_report_pdf(rec: dict) -> bytes:
         ], [page_w * 0.28, page_w * 0.72]))
 
         ld = payload.get("learning") or {}
-        elements.append(Paragraph("10. LEARNING &amp; DEVELOPMENT", sec_s))
+        elements.append(Paragraph("09. LEARNING &amp; DEVELOPMENT", sec_s))
         elements.append(std_table([
             [Paragraph("New Skills / Knowledge Learned", lbl_s), Paragraph(_safe(ld.get("learned")), val_s)],
             [Paragraph("Skill to Improve Next", lbl_s), Paragraph(_safe(ld.get("improve_next")), val_s)],
@@ -531,7 +524,7 @@ def generate_report_pdf(rec: dict) -> bytes:
         ], [page_w * 0.30, page_w * 0.70]))
 
     # ACTION PLAN
-    ap_num = "11" if is_monthly else "06"
+    ap_num = "10" if is_monthly else "05"
     elements.append(Paragraph(f"{ap_num}. {'NEXT MONTH' if is_monthly else 'NEXT WORKING DAY'} ACTION PLAN", sec_s))
     ap_rows = [[Paragraph(h, th_s) for h in ["Priority", "Project / Task", "Expected Deliverable", "Target Date", "Priority Level"]]]
     for idx, r in enumerate(payload.get("action_plan") or [], 1):
@@ -541,7 +534,7 @@ def generate_report_pdf(rec: dict) -> bytes:
     # MONTHLY-ONLY SELF REVIEW
     if is_monthly:
         sr = payload.get("self_review") or {}
-        elements.append(Paragraph("12. EMPLOYEE SELF-REVIEW", sec_s))
+        elements.append(Paragraph("11. EMPLOYEE SELF-REVIEW", sec_s))
         elements.append(std_table([
             [Paragraph("What went well?", lbl_s), Paragraph(_safe(sr.get("went_well")), val_s)],
             [Paragraph("What could be better?", lbl_s), Paragraph(_safe(sr.get("could_improve")), val_s)],
@@ -712,15 +705,22 @@ def create_report(req: SaveReportRequest, session: Optional[str] = Cookie(defaul
                 detail=f"Monthly report is locked until {unlock_date.strftime('%d %b %Y')} (last 3 days of the month).",
             )
 
-    if rtype == "daily":
-        rdate = now_ist().date().isoformat() if user["role"] != "admin" else (req.report_date or now_ist().date().isoformat())
-    else:
-        rdate = None
-
-    # Enforce permanent Reporting Manager from DB
+    # Enforce permanent Reporting Manager from DB & validate From/To range (max 3 days)
     payload_copy = dict(req.payload or {})
     emp_info = dict(payload_copy.get("employee_info") or {})
     emp_info["reporting_manager"] = user["reporting_manager"]
+
+    if rtype == "daily":
+        today_str = now_ist().date().isoformat()
+        d_from = emp_info.get("reporting_date_from") or req.report_date or today_str
+        d_to = emp_info.get("reporting_date_to") or d_from
+        d_from, d_to = validate_reporting_date_range(d_from, d_to)
+        emp_info["reporting_date_from"] = d_from
+        emp_info["reporting_date_to"] = d_to
+        rdate = d_from
+    else:
+        rdate = None
+
     payload_copy["employee_info"] = emp_info
 
     conn = None
@@ -763,7 +763,10 @@ def update_report(report_id: int, req: SaveReportRequest, session: Optional[str]
     try:
         conn = get_db_connection()
         with conn.cursor() as cur:
-            cur.execute("SELECT emp_id, payload_json, rows_json FROM reports WHERE id = %s LIMIT 1", (report_id,))
+            cur.execute(
+                "SELECT emp_id, report_type, payload_json, rows_json FROM reports WHERE id = %s LIMIT 1",
+                (report_id,),
+            )
             existing = cur.fetchone()
             if not existing:
                 raise HTTPException(status_code=404, detail="Report not found")
@@ -781,18 +784,58 @@ def update_report(report_id: int, req: SaveReportRequest, session: Optional[str]
             payload_copy = dict(req.payload or {})
             emp_info = dict(payload_copy.get("employee_info") or {})
             emp_info["reporting_manager"] = orig_mgr
+
+            rtype = (existing.get("report_type") or req.report_type or "daily").lower()
+            new_rdate = None
+            if rtype == "daily":
+                d_from = emp_info.get("reporting_date_from") or req.report_date
+                d_to = emp_info.get("reporting_date_to") or d_from
+                d_from, d_to = validate_reporting_date_range(d_from, d_to)
+                emp_info["reporting_date_from"] = d_from
+                emp_info["reporting_date_to"] = d_to
+                new_rdate = d_from
+
             payload_copy["employee_info"] = emp_info
 
             cur.execute(
                 """
                 UPDATE reports
-                SET payload_json = %s::jsonb, updated_at = NOW()
+                SET payload_json = %s::jsonb,
+                    report_date = COALESCE(%s, report_date),
+                    updated_at = NOW()
                 WHERE id = %s
                 """,
-                (json.dumps(payload_copy), report_id),
+                (json.dumps(payload_copy), new_rdate, report_id),
             )
             conn.commit()
             return {"ok": True, "id": report_id}
+    finally:
+        if conn:
+            conn.close()
+
+
+@app.delete("/api/reports/{report_id}")
+def delete_my_report(report_id: int, session: Optional[str] = Cookie(default=None)):
+    user = require_user(session)
+    conn = None
+    try:
+        conn = get_db_connection()
+        with conn.cursor() as cur:
+            cur.execute("SELECT emp_id, payload_json, rows_json FROM reports WHERE id = %s LIMIT 1", (report_id,))
+            existing = cur.fetchone()
+            if not existing:
+                raise HTTPException(status_code=404, detail="Report not found")
+            if user["role"] != "admin" and existing["emp_id"].upper() != user["id"].upper():
+                raise HTTPException(status_code=403, detail="Not authorized to delete this report")
+            if is_legacy_record(existing):
+                raise HTTPException(
+                    status_code=400,
+                    detail="Legacy reports are preserved read-only and cannot be deleted from the employee portal",
+                )
+
+            cur.execute("DELETE FROM reports WHERE id = %s", (report_id,))
+            conn.commit()
+            return {"ok": True}
     finally:
         if conn:
             conn.close()
@@ -1084,7 +1127,7 @@ HTML_PAGE = """<!DOCTYPE html>
       </div>
 
       <div>
-        <h2 class="text-sm font-bold text-slate-900 border-b pb-2 mb-3">MY PREVIOUS REPORTS (View &amp; Edit — Admin Only Delete)</h2>
+        <h2 class="text-sm font-bold text-slate-900 border-b pb-2 mb-3">MY PREVIOUS REPORTS (View, Edit &amp; Delete)</h2>
         <div class="overflow-x-auto border border-slate-300 rounded-lg">
           <table class="w-full text-sm border-collapse">
             <thead class="bg-[#2c4c63] text-white text-xs">
@@ -1114,7 +1157,7 @@ HTML_PAGE = """<!DOCTYPE html>
         </button>
       </div>
 
-      <!-- 01 EMPLOYEE INFORMATION (Reporting Manager & Reporting Date are Permanent / Read-Only) -->
+      <!-- 01 EMPLOYEE INFORMATION -->
       <section class="space-y-2">
         <h3 class="text-sm font-bold text-[#133c4c] border-b pb-1">01. EMPLOYEE INFORMATION</h3>
         <div class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-3 text-sm bg-slate-50 p-4 rounded-lg border">
@@ -1123,7 +1166,15 @@ HTML_PAGE = """<!DOCTYPE html>
           <div><span class="block text-xs font-semibold text-slate-500">Designation</span><span id="fi-desig" class="font-semibold"></span></div>
           <div><span class="block text-xs font-semibold text-slate-500">Department</span><span id="fi-dept" class="font-semibold"></span></div>
           <div><span class="block text-xs font-semibold text-slate-500">Reporting Manager</span><span id="fi-manager" class="font-semibold block mt-1"></span></div>
-          <div id="fi-date-wrap"><span class="block text-xs font-semibold text-slate-500">Reporting Date</span><span id="fi-date" class="font-semibold block mt-1"></span></div>
+          <div id="fi-date-wrap" class="lg:col-span-2">
+            <span class="block text-xs font-semibold text-slate-500">Reporting Date (Max 3-day range)</span>
+            <div class="flex flex-wrap items-center gap-2 mt-0.5">
+              <label class="text-xs font-medium text-slate-600">From:</label>
+              <input id="fi-date-from" type="date" class="border rounded px-2 py-1 text-sm bg-white" />
+              <label class="text-xs font-medium text-slate-600">To:</label>
+              <input id="fi-date-to" type="date" class="border rounded px-2 py-1 text-sm bg-white" />
+            </div>
+          </div>
           <div id="fi-month-wrap" class="hidden"><span class="block text-xs font-semibold text-slate-500">Reporting Month</span><span id="fi-month-label" class="font-semibold block mt-1"></span></div>
           <div id="fi-doj-wrap" class="hidden"><span class="block text-xs font-semibold text-slate-500">Date of Joining</span><input id="fi-doj" type="text" class="w-full border rounded px-2 py-1 mt-0.5 text-sm bg-white" /></div>
           <div id="fi-wdays-wrap" class="hidden"><span class="block text-xs font-semibold text-slate-500">Working Days (6/wk) / Leave</span><div class="flex gap-2 mt-0.5"><input id="fi-wdays" type="text" class="w-20 border rounded px-2 py-1 text-sm bg-white" placeholder="Days" /><input id="fi-leave" type="text" class="w-20 border rounded px-2 py-1 text-sm bg-white" placeholder="Leave" /></div></div>
@@ -1181,25 +1232,10 @@ HTML_PAGE = """<!DOCTYPE html>
         </div>
       </section>
 
-      <!-- DEPARTMENT-SPECIFIC PERFORMANCE -->
-      <section class="space-y-2">
-        <div class="flex items-center justify-between border-b pb-1">
-          <h3 id="sec-05-title" class="text-sm font-bold text-[#133c4c]">05. DEPARTMENT-SPECIFIC PERFORMANCE</h3>
-          <button type="button" onclick="addDeptRow()" class="text-xs bg-[#2c4c63] text-white px-2.5 py-1 rounded">+ Add Row</button>
-        </div>
-        <p id="dept-helper-text" class="text-xs text-slate-600"></p>
-        <div class="overflow-x-auto border rounded-lg">
-          <table class="w-full text-xs border-collapse min-w-[750px]">
-            <thead id="dept-thead" class="bg-[#2c4c63] text-white"></thead>
-            <tbody id="dept-tbody"></tbody>
-          </table>
-        </div>
-      </section>
-
       <!-- PENDING WORK -->
       <section class="space-y-2">
         <div class="flex items-center justify-between border-b pb-1">
-          <h3 id="sec-pending-title" class="text-sm font-bold text-[#133c4c]">06. PENDING WORK</h3>
+          <h3 id="sec-pending-title" class="text-sm font-bold text-[#133c4c]">05. PENDING WORK</h3>
           <button type="button" onclick="addPendingRow()" class="text-xs bg-[#2c4c63] text-white px-2.5 py-1 rounded">+ Add Row</button>
         </div>
         <div class="overflow-x-auto border rounded-lg">
@@ -1222,7 +1258,7 @@ HTML_PAGE = """<!DOCTYPE html>
       <!-- MONTHLY-ONLY MIDDLE SECTIONS (REMOVED FROM DAILY) -->
       <div id="monthly-mid-sections" class="space-y-6">
         <section class="space-y-2">
-          <h3 class="text-sm font-bold text-[#133c4c] border-b pb-1">07. CHALLENGES &amp; PROBLEMS</h3>
+          <h3 class="text-sm font-bold text-[#133c4c] border-b pb-1">06. CHALLENGES &amp; PROBLEMS</h3>
           <div class="grid grid-cols-1 md:grid-cols-2 gap-3 text-sm">
             <div><label class="text-xs font-semibold">Technical</label><textarea id="ch-tech" rows="2" class="w-full border rounded p-2 mt-1"></textarea></div>
             <div><label class="text-xs font-semibold">Resource / Team</label><textarea id="ch-team" rows="2" class="w-full border rounded p-2 mt-1"></textarea></div>
@@ -1233,7 +1269,7 @@ HTML_PAGE = """<!DOCTYPE html>
         </section>
 
         <section class="space-y-2">
-          <h3 class="text-sm font-bold text-[#133c4c] border-b pb-1">08. SUPPORT REQUIRED FROM MANAGEMENT</h3>
+          <h3 class="text-sm font-bold text-[#133c4c] border-b pb-1">07. SUPPORT REQUIRED FROM MANAGEMENT</h3>
           <div class="grid grid-cols-1 md:grid-cols-3 gap-3 text-sm">
             <div>
               <label class="text-xs font-semibold">Select Support Type</label>
@@ -1249,7 +1285,7 @@ HTML_PAGE = """<!DOCTYPE html>
         </section>
 
         <section class="space-y-2">
-          <h3 class="text-sm font-bold text-[#133c4c] border-b pb-1">09. PROCESS IMPROVEMENT</h3>
+          <h3 class="text-sm font-bold text-[#133c4c] border-b pb-1">08. PROCESS IMPROVEMENT</h3>
           <div class="grid grid-cols-1 md:grid-cols-2 gap-3 text-sm">
             <div><label class="text-xs font-semibold">Did you identify any process that can be improved?</label><select id="pi-id" class="w-full border rounded p-2 mt-1"><option>No</option><option>Yes</option></select></div>
             <div><label class="text-xs font-semibold">Current Problem</label><input id="pi-prob" type="text" class="w-full border rounded p-2 mt-1" /></div>
@@ -1259,7 +1295,7 @@ HTML_PAGE = """<!DOCTYPE html>
         </section>
 
         <section class="space-y-2">
-          <h3 class="text-sm font-bold text-[#133c4c] border-b pb-1">10. LEARNING &amp; DEVELOPMENT</h3>
+          <h3 class="text-sm font-bold text-[#133c4c] border-b pb-1">09. LEARNING &amp; DEVELOPMENT</h3>
           <div class="grid grid-cols-1 md:grid-cols-2 gap-3 text-sm">
             <div><label class="text-xs font-semibold">New skills / knowledge learned</label><textarea id="ld-learned" rows="2" class="w-full border rounded p-2 mt-1"></textarea></div>
             <div><label class="text-xs font-semibold">Skill to improve next</label><textarea id="ld-improve" rows="2" class="w-full border rounded p-2 mt-1"></textarea></div>
@@ -1272,7 +1308,7 @@ HTML_PAGE = """<!DOCTYPE html>
       <!-- ACTION PLAN -->
       <section class="space-y-2">
         <div class="flex items-center justify-between border-b pb-1">
-          <h3 id="sec-11-title" class="text-sm font-bold text-[#133c4c]">11. ACTION PLAN</h3>
+          <h3 id="sec-11-title" class="text-sm font-bold text-[#133c4c]">10. ACTION PLAN</h3>
           <button type="button" onclick="addActionRow()" class="text-xs bg-[#2c4c63] text-white px-2.5 py-1 rounded">+ Add Row</button>
         </div>
         <div class="overflow-x-auto border rounded-lg">
@@ -1293,7 +1329,7 @@ HTML_PAGE = """<!DOCTYPE html>
 
       <!-- EMPLOYEE SELF-REVIEW (MONTHLY ONLY — REMOVED FROM DAILY) -->
       <section id="sec-self-review" class="space-y-2">
-        <h3 class="text-sm font-bold text-[#133c4c] border-b pb-1">12. EMPLOYEE SELF-REVIEW</h3>
+        <h3 class="text-sm font-bold text-[#133c4c] border-b pb-1">11. EMPLOYEE SELF-REVIEW</h3>
         <div class="grid grid-cols-1 md:grid-cols-3 gap-3 text-sm">
           <div><label class="text-xs font-semibold">What went well?</label><textarea id="sr-well" rows="2" class="w-full border rounded p-2 mt-1"></textarea></div>
           <div><label class="text-xs font-semibold">What could be better / improve next?</label><textarea id="sr-imp" rows="2" class="w-full border rounded p-2 mt-1"></textarea></div>
@@ -1451,6 +1487,34 @@ function esc(s) {
   return String(s || "").replace(/[&<>"']/g, c => ({ "&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;" }[c]));
 }
 
+function addDaysIso(dateStr, days) {
+  const [y, m, d] = dateStr.split("-").map(Number);
+  const dt = new Date(Date.UTC(y, m - 1, d + days));
+  return dt.toISOString().slice(0, 10);
+}
+
+function syncDateToLimits() {
+  const fromInp = document.getElementById("fi-date-from");
+  const toInp = document.getElementById("fi-date-to");
+  if (!fromInp.value) return;
+  const maxTo = addDaysIso(fromInp.value, 3);
+  toInp.min = fromInp.value;
+  toInp.max = maxTo;
+  if (!toInp.value || toInp.value < fromInp.value) toInp.value = fromInp.value;
+  if (toInp.value > maxTo) toInp.value = maxTo;
+}
+
+document.getElementById("fi-date-from").addEventListener("change", syncDateToLimits);
+document.getElementById("fi-date-to").addEventListener("change", syncDateToLimits);
+
+function formatReportPeriod(r) {
+  if (r.report_type === "monthly") return `${MONTHS[r.month - 1]} ${r.year}`;
+  const info = (r.payload_json && r.payload_json.employee_info) || {};
+  const dFrom = info.reporting_date_from || r.report_date || "";
+  const dTo = info.reporting_date_to || dFrom;
+  return (dFrom && dTo && dFrom !== dTo) ? `${dFrom} to ${dTo}` : dFrom;
+}
+
 // Password eye toggle
 document.getElementById("toggle-pw-btn").addEventListener("click", () => {
   const inp = document.getElementById("login-password");
@@ -1550,11 +1614,14 @@ async function renderEmployeeDashboard() {
   list.forEach(r => {
     const tr = document.createElement("tr");
     tr.className = "hover:bg-slate-50";
-    const period = r.report_type === "monthly" ? `${MONTHS[r.month - 1]} ${r.year}` : (r.report_date || "");
+    const period = formatReportPeriod(r);
     const oldTag = r.is_legacy ? `<span class="ml-1 px-1.5 py-0.5 rounded bg-amber-100 text-amber-800 text-[10px]">OLD</span>` : "";
     const viewBtn = r.is_legacy
       ? `<button class="text-amber-700 hover:underline font-semibold text-xs" onclick='viewLegacyReport(${JSON.stringify(r).replace(/'/g,"&#39;")})'>View (Old Format)</button>`
       : `<button class="text-[#133c4c] hover:underline font-semibold text-xs" onclick='editExistingReport(${JSON.stringify(r).replace(/'/g,"&#39;")})'>View / Edit</button>`;
+    const delBtn = r.is_legacy
+      ? ""
+      : `<button class="text-red-600 hover:underline font-semibold text-xs" onclick="employeeDeleteReport(${r.id})">Delete</button>`;
     tr.innerHTML = `
       <td class="p-2.5 font-semibold uppercase text-xs">${esc(r.report_type)}${oldTag}</td>
       <td class="p-2.5">${esc(period)}</td>
@@ -1562,10 +1629,22 @@ async function renderEmployeeDashboard() {
       <td class="p-2.5 text-center space-x-2">
         ${viewBtn}
         <a class="text-emerald-700 hover:underline font-semibold text-xs" href="/api/reports/${r.id}/pdf">PDF</a>
+        ${delBtn}
       </td>
     `;
     tbody.appendChild(tr);
   });
+}
+
+async function employeeDeleteReport(id) {
+  if (!confirm("Delete this report permanently?")) return;
+  const res = await fetch(`/api/reports/${id}`, { method: "DELETE" });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    alert(data.detail || "Could not delete report.");
+    return;
+  }
+  renderEmployeeDashboard();
 }
 
 document.getElementById("open-daily-btn").onclick = () => openReportForm("daily", null);
@@ -1587,51 +1666,6 @@ function addProjectRow(d = {}) {
     <td class="p-1 text-center"><button type="button" class="text-red-500 font-bold" onclick="this.closest('tr').remove()">&times;</button></td>
   `;
   document.getElementById("proj-tbody").appendChild(tr);
-}
-
-function setupDeptTable(deptCat, isMonthly) {
-  const thead = document.getElementById("dept-thead");
-  const title = document.getElementById("sec-05-title");
-  const helper = document.getElementById("dept-helper-text");
-  const num = isMonthly ? "05" : "04";
-  if (deptCat === "xr_vr") {
-    title.textContent = `${num}. DEPARTMENT-SPECIFIC PERFORMANCE — XR & VR DEVELOPMENT`;
-    helper.textContent = "Include: 3D assets created/modified, Unity/Unreal development, Scenes/modules completed, Interactions implemented, Testing, Client/demo builds, Bugs/issues resolved.";
-    thead.innerHTML = `<tr><th class="p-2 text-left">Project</th><th class="p-2 text-left">Asset / Feature / Module</th><th class="p-2 text-left">Work Completed</th><th class="p-2 text-center">Status</th><th class="p-2 text-center">Completion %</th><th class="p-2 w-[4%]"></th></tr>`;
-  } else if (deptCat === "ui_ux") {
-    title.textContent = `${num}. DEPARTMENT-SPECIFIC PERFORMANCE — UI/UX DESIGN`;
-    helper.textContent = "Include: Wireframes, UI Mockups, Prototypes, Graphic Designs, Design Systems, Client / Brand UI Work.";
-    thead.innerHTML = `<tr><th class="p-2 text-left">Activity</th><th class="p-2 text-center">Quantity</th><th class="p-2 text-center">Completed</th><th class="p-2 text-left">Result / Performance</th><th class="p-2 w-[4%]"></th></tr>`;
-  } else {
-    title.textContent = `${num}. DEPARTMENT-SPECIFIC PERFORMANCE — SOFTWARE DEVELOPMENT`;
-    helper.textContent = "Include: Features/modules developed, Bugs/issues resolved, APIs developed/integrated, Database work, Deployments/releases, Testing completed, Documentation.";
-    thead.innerHTML = `<tr><th class="p-2 text-left">Project</th><th class="p-2 text-left">Module / Feature</th><th class="p-2 text-left">Work Done</th><th class="p-2 text-center">Status</th><th class="p-2 text-center">Completion %</th><th class="p-2 w-[4%]"></th></tr>`;
-  }
-}
-
-function addDeptRow(d = {}) {
-  const cat = window._activeDeptCat || currentUser.dept_category;
-  const tr = document.createElement("tr");
-  tr.className = "border-t";
-  if (cat === "ui_ux") {
-    tr.innerHTML = `
-      <td class="p-1"><input class="d-c1 w-full border rounded p-1" value="${esc(d.col1)}" placeholder="e.g. Wireframes / Prototypes" /></td>
-      <td class="p-1"><input class="d-c2 w-full border rounded p-1 text-center" value="${esc(d.col2)}" /></td>
-      <td class="p-1"><input class="d-c3 w-full border rounded p-1 text-center" value="${esc(d.col3)}" /></td>
-      <td class="p-1"><textarea rows="2" class="d-c4 w-full border rounded p-1">${esc(d.col4)}</textarea></td>
-      <td class="p-1 text-center"><button type="button" class="text-red-500 font-bold" onclick="this.closest('tr').remove()">&times;</button></td>
-    `;
-  } else {
-    tr.innerHTML = `
-      <td class="p-1"><input class="d-c1 w-full border rounded p-1" value="${esc(d.col1)}" /></td>
-      <td class="p-1"><input class="d-c2 w-full border rounded p-1" value="${esc(d.col2)}" /></td>
-      <td class="p-1"><textarea rows="2" class="d-c3 w-full border rounded p-1">${esc(d.col3)}</textarea></td>
-      <td class="p-1"><select class="d-c4 w-full border rounded p-1"><option ${d.col4==="Completed"?"selected":""}>Completed</option><option ${!d.col4||d.col4==="Ongoing"?"selected":""}>Ongoing</option><option ${d.col4==="Pending"?"selected":""}>Pending</option></select></td>
-      <td class="p-1"><input type="number" min="0" max="100" class="d-c5 w-full border rounded p-1 text-center" value="${esc(d.col5 ?? 0)}" /></td>
-      <td class="p-1 text-center"><button type="button" class="text-red-500 font-bold" onclick="this.closest('tr').remove()">&times;</button></td>
-    `;
-  }
-  document.getElementById("dept-tbody").appendChild(tr);
 }
 
 function addPendingRow(d = {}) {
@@ -1691,9 +1725,6 @@ function openReportForm(type, existingRec) {
   document.getElementById("form-mode-note").textContent = existingRec ? `Editing existing ${type} report (#${existingRec.id})` : `Creating new ${type} report`;
 
   const dept = existingRec ? existingRec.department : currentUser.department;
-  const dLower = (dept || "").toLowerCase();
-  window._activeDeptCat = (dLower.includes("xr") || dLower.includes("vr")) ? "xr_vr" : (dLower.includes("ui") || dLower.includes("ux") || dLower.includes("design")) ? "ui_ux" : "software";
-  setupDeptTable(window._activeDeptCat, isMonthly);
 
   // Toggle Daily vs Monthly fields & sections
   document.getElementById("fi-date-wrap").classList.toggle("hidden", isMonthly);
@@ -1709,8 +1740,8 @@ function openReportForm(type, existingRec) {
   document.getElementById("sec-self-review").classList.toggle("hidden", !isMonthly);
 
   document.getElementById("sec-02-title").textContent = isMonthly ? "02. MONTHLY EXECUTIVE SUMMARY" : "02. DAILY EXECUTIVE SUMMARY";
-  document.getElementById("sec-pending-title").textContent = isMonthly ? "06. PENDING WORK" : "05. PENDING WORK";
-  document.getElementById("sec-11-title").textContent = isMonthly ? "11. NEXT MONTH ACTION PLAN" : "06. NEXT WORKING DAY ACTION PLAN";
+  document.getElementById("sec-pending-title").textContent = isMonthly ? "05. PENDING WORK" : "04. PENDING WORK";
+  document.getElementById("sec-11-title").textContent = isMonthly ? "10. NEXT MONTH ACTION PLAN" : "05. NEXT WORKING DAY ACTION PLAN";
   document.getElementById("exec-resp-label").textContent = isMonthly ? "List your 3-5 most important responsibilities this month:" : "List your 3 most important responsibilities today:";
 
   const p = existingRec ? (existingRec.payload_json || {}) : {};
@@ -1720,7 +1751,13 @@ function openReportForm(type, existingRec) {
   document.getElementById("fi-desig").textContent = existingRec ? existingRec.designation : currentUser.designation;
   document.getElementById("fi-dept").textContent = dept;
   document.getElementById("fi-manager").textContent = (info.reporting_manager || currentUser.reporting_manager || "—");
-  document.getElementById("fi-date").textContent = (existingRec && existingRec.report_date) ? existingRec.report_date : appStatus.today;
+
+  const savedFrom = info.reporting_date_from || (existingRec && existingRec.report_date) || appStatus.today;
+  const savedTo = info.reporting_date_to || savedFrom;
+  document.getElementById("fi-date-from").value = savedFrom;
+  document.getElementById("fi-date-to").value = savedTo;
+  syncDateToLimits();
+
   document.getElementById("fi-month-label").textContent = existingRec ? `${MONTHS[existingRec.month - 1]} ${existingRec.year}` : `${appStatus.month_name} ${appStatus.year}`;
   document.getElementById("fi-doj").value = info.date_of_joining ?? currentUser.date_of_joining ?? "";
   document.getElementById("fi-wdays").value = info.working_days ?? appStatus.working_days;
@@ -1740,9 +1777,6 @@ function openReportForm(type, existingRec) {
   document.getElementById("ach-2").value = ach.a2 || "";
   document.getElementById("ach-3").value = ach.a3 || "";
   document.getElementById("ach-qty").value = ach.quantifiable_output || "";
-
-  document.getElementById("dept-tbody").innerHTML = "";
-  (p.dept_performance && p.dept_performance.length ? p.dept_performance : [{}]).forEach(addDeptRow);
 
   document.getElementById("pending-tbody").innerHTML = "";
   (p.pending_work && p.pending_work.length ? p.pending_work : [{}]).forEach(addPendingRow);
@@ -1834,11 +1868,12 @@ function viewLegacyReport(rec) {
 }
 
 function collectPayload() {
-  const cat = window._activeDeptCat || currentUser.dept_category;
   const isMonthly = activeReportType === "monthly";
   const data = {
     employee_info: {
       reporting_manager: document.getElementById("fi-manager").textContent,
+      reporting_date_from: document.getElementById("fi-date-from").value,
+      reporting_date_to: document.getElementById("fi-date-to").value,
       date_of_joining: document.getElementById("fi-doj").value,
       working_days: document.getElementById("fi-wdays").value,
       leave_days: document.getElementById("fi-leave").value,
@@ -1855,13 +1890,6 @@ function collectPayload() {
       work_completed: tr.querySelector(".p-done").value,
       status: tr.querySelector(".p-stat").value,
       completion_pct: tr.querySelector(".p-pct").value,
-    })),
-    dept_performance: [...document.querySelectorAll("#dept-tbody tr")].map(tr => ({
-      col1: tr.querySelector(".d-c1").value,
-      col2: tr.querySelector(".d-c2").value,
-      col3: tr.querySelector(".d-c3").value,
-      col4: tr.querySelector(".d-c4").value,
-      col5: cat === "ui_ux" ? "" : (tr.querySelector(".d-c5")?.value || ""),
     })),
     pending_work: [...document.querySelectorAll("#pending-tbody tr")].map(tr => ({
       task: tr.querySelector(".pw-task").value,
@@ -1924,7 +1952,7 @@ document.getElementById("save-report-btn").onclick = async () => {
     report_type: activeReportType,
     month: appStatus.month,
     year: appStatus.year,
-    report_date: document.getElementById("fi-date").textContent.trim(),
+    report_date: document.getElementById("fi-date-from").value,
     payload: collectPayload(),
   };
   const url = editingReportId ? `/api/reports/${editingReportId}` : "/api/reports";
@@ -1993,7 +2021,7 @@ function renderAdminLogTable() {
   rows.forEach(r => {
     const tr = document.createElement("tr");
     tr.className = "hover:bg-slate-50";
-    const period = r.report_type === "monthly" ? `${MONTHS[r.month - 1]} ${r.year}` : (r.report_date || "");
+    const period = formatReportPeriod(r);
     const oldTag = r.is_legacy ? `<span class="ml-1 px-1.5 py-0.5 rounded bg-amber-100 text-amber-800 text-[10px]">OLD</span>` : "";
     const viewBtn = r.is_legacy
       ? `<button class="text-amber-700 hover:underline font-semibold text-xs" onclick='viewLegacyReport(${JSON.stringify(r).replace(/'/g,"&#39;")})'>View (Old Format)</button>`
